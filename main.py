@@ -65,11 +65,13 @@ from phase3_hybrid_rag import (  # noqa: E402
 SYSTEM_PROMPT_WITH_TOOLS = (
     "You are a strict Senior Software Engineer. You have a `search_codebase` "
     "tool that searches the code provided for this task (the snippet under "
-    "review, plus any attached context files) for related functions or "
-    "classes. Use it only when the code calls a helper you haven't seen yet, "
-    "or to check whether a pattern (e.g. a security issue) repeats elsewhere. "
-    "Do not search for things already visible in the message. Structure your "
-    "response exactly as instructed in the user's message."
+    "review, plus any attached context files). "
+    "MANDATORY: before judging or calling any function, class or method that "
+    "the snippet imports or uses but does not define, call `search_codebase` "
+    "to look up its real definition and signature. Never guess parameter or "
+    "return types. If the search finds nothing for a name, say explicitly in "
+    "your review that you could not verify it, and do not invent its signature. "
+    "Structure your response exactly as instructed in the user's message."
 )
 
 SYSTEM_PROMPT_NO_TOOLS = (
