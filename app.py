@@ -6,10 +6,12 @@ Enterprise Edition with PyTest Generator & Diff View
 import os
 import re
 import asyncio
+import threading
 import streamlit as st
 
 # Import verified asynchronous orchestration pipeline from main.py
-from main import run_agent_query
+from config import MODEL_CHAIN, is_transient
+from main import run_agent_query, warm_up
 
 # 1. Page Configuration (Strictly clean, no emojis)
 st.set_page_config(
@@ -17,6 +19,19 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded"
 )
+
+
+
+@st.cache_resource(show_spinner=False)
+def _start_background_warmup() -> bool:
+    """Loads the embedding + reranker weights once per server process, in a
+    background thread, so the page renders immediately and the first review
+    that needs the search tool doesn't pay the model-load cost."""
+    threading.Thread(target=warm_up, daemon=True).start()
+    return True
+
+
+_start_background_warmup()
 
 # 2. Enterprise Minimalist CSS
 st.markdown("""
@@ -100,11 +115,26 @@ st.markdown("""
 with st.sidebar:
     st.markdown("### System Configuration")
     
+    keep_history = st.checkbox(
+        "Remember conversation across reviews",
+        value=False,
+        help=(
+            "Off (recommended): every review is independent, which is faster and "
+            "keeps earlier reviews from influencing the new one. On: all reviews "
+            "share the Thread ID below and the full history is re-sent to the "
+            "model each time, so it gets slower as the thread grows."
+        ),
+    )
     session_id = st.text_input(
         "Active Thread ID:",
         value="production_review_alpha",
-        help="Persistence key in SQLite (agent_memory.db) across restarts."
+        disabled=not keep_history,
+        help="Persistence key in SQLite (agent_memory.db). Only used when 'Remember conversation' is on."
     )
+
+    def thread_for(suffix: str = ""):
+        """None -> main.py creates a fresh thread for this single request."""
+        return f"{session_id}{suffix}" if keep_history else None
     
     st.markdown("---")
     st.markdown("### Specialized Audit Modules")
@@ -227,8 +257,8 @@ with st.sidebar:
 st.markdown('<div class="main-title">Autonomous Code Analysis Studio</div>', unsafe_allow_html=True)
 st.markdown(
     '<div class="sub-title">'
-    'Orchestrated with LangGraph | Hybrid RAG Tool-Calling | Gemini 3.1 Flash Lite'
-    '</div>', 
+    f'Orchestrated with LangGraph | Hybrid RAG Tool-Calling | Gemini ({MODEL_CHAIN[0]})'
+    '</div>',
     unsafe_allow_html=True
 )
 
@@ -245,8 +275,8 @@ with st.expander("How does this work?"):
         "is defined or used before judging it. Any search it runs is shown in a 🔎 expander under the result.\n"
         "5. **Compare** the original and refactored code side by side, or switch to the *PyTest Suite Generator* "
         "tab to get an automated test suite for the same code.\n\n"
-        "Each session is saved under its **Thread ID** (sidebar) in a local SQLite database, so you can return "
-        "to the same conversation later."
+        "By default every review is independent. Turn on **Remember conversation** in the sidebar to keep "
+        "one **Thread ID** in the local SQLite database and continue the same conversation later."
     )
 
 # 5. Multi-Tab Navigation (4 Dedicated Tabs)
@@ -269,22 +299,34 @@ def show_friendly_error(error: Exception) -> None:
     """Turns raw Gemini API errors into a readable message instead of
     dumping the JSON blob on the user."""
     text = str(error)
-    if "503" in text or "UNAVAILABLE" in text:
-        st.warning(
-            "Google's Gemini model is temporarily overloaded (503). The app already "
-            "retried automatically a few times. Please wait a minute and press the "
-            "button again."
-        )
+    if "GEMINI_API_KEY" in text:
+        st.error("GEMINI_API_KEY is not set. Add it to your environment or Streamlit Secrets.")
     elif "429" in text or "RESOURCE_EXHAUSTED" in text:
         st.warning(
-            "Gemini API quota reached (429). Please wait about 60 seconds and try again."
+            "Gemini API quota reached (429) on all configured models "
+            f"({', '.join(MODEL_CHAIN)}). Please wait about 60 seconds and try again."
         )
-    elif "GEMINI_API_KEY" in text:
-        st.error("GEMINI_API_KEY is not set. Add it to your environment or Streamlit Secrets.")
+    elif is_transient(error):
+        st.warning(
+            "Google's Gemini service is temporarily overloaded. The app retried and also "
+            f"tried its backup model(s) ({', '.join(MODEL_CHAIN)}), but none responded. "
+            "Please try again in about a minute."
+        )
     else:
         st.error(f"Execution Error: {text}")
     with st.expander("Technical details"):
         st.code(text)
+
+
+def run_async(coro):
+    """Runs one coroutine to completion on a private event loop (Streamlit
+    reruns the script on a worker thread that has no loop of its own)."""
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        return loop.run_until_complete(coro)
+    finally:
+        loop.close()
 
 
 def build_context_files(primary_code: str, primary_label: str = "review_snippet.py") -> dict:
@@ -387,21 +429,20 @@ with tab_review:
 
                     context_files = build_context_files(user_code)
 
-                    event_loop = asyncio.new_event_loop()
-                    asyncio.set_event_loop(event_loop)
                     try:
-                        evaluation_response, tool_calls_used = event_loop.run_until_complete(
-                            run_agent_query(formatted_prompt, session_id=session_id, context_files=context_files)
+                        evaluation_response, tool_calls_used = run_async(
+                            run_agent_query(formatted_prompt, session_id=thread_for(), context_files=context_files)
                         )
                         st.session_state["last_review"] = evaluation_response
                         st.session_state["last_review_tool_calls"] = tool_calls_used
                         st.session_state["original_code"] = user_code
+                        # Keep the PyTest tab's box in sync with the reviewed code
+                        # (a keyed widget ignores `value=` after its first render).
+                        st.session_state["test_code_input"] = user_code
                         st.markdown(evaluation_response)
                         render_tool_call_log(tool_calls_used)
                     except Exception as error:
                         show_friendly_error(error)
-                    finally:
-                        event_loop.close()
         elif "last_review" in st.session_state:
             st.markdown(st.session_state["last_review"])
             render_tool_call_log(st.session_state.get("last_review_tool_calls", []))
@@ -441,10 +482,10 @@ with tab_tests:
         st.markdown("**Target Function / Code for Testing**")
         
         # Preload with code from review tab if available
-        default_test_target = st.session_state.get("original_code", "")
+        if "test_code_input" not in st.session_state:
+            st.session_state["test_code_input"] = st.session_state.get("original_code", "")
         test_target_code = st.text_area(
             "Paste Python Code to Test:",
-            value=default_test_target,
             height=340,
             placeholder="def function_to_test():\n    pass",
             key="test_code_input"
@@ -476,18 +517,14 @@ with tab_tests:
                     
                     context_files = build_context_files(test_target_code, primary_label="test_target.py")
 
-                    event_loop = asyncio.new_event_loop()
-                    asyncio.set_event_loop(event_loop)
                     try:
-                        test_response, test_tool_calls = event_loop.run_until_complete(
-                            run_agent_query(test_prompt, session_id=f"{session_id}_tests", context_files=context_files)
+                        test_response, test_tool_calls = run_async(
+                            run_agent_query(test_prompt, session_id=thread_for("_tests"), context_files=context_files)
                         )
                         st.markdown(test_response)
                         render_tool_call_log(test_tool_calls)
                     except Exception as error:
                         show_friendly_error(error)
-                    finally:
-                        event_loop.close()
         else:
             st.info("Input a Python function or snippet on the left and click 'Generate Test Suite' to produce automated tests.")
 

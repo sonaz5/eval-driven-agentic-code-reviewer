@@ -1,16 +1,74 @@
 """
 Phase 3 -- Hybrid RAG Indexing, Retrieval (BM25 + Sentence Transformers) and Reranking
-Optimized for in-memory snippet chunking and main.py orchestration.
+
+Used in-process by main.py. Also stays backward compatible with
+phase4_agent.py and phase5_mcpserver.py, which call `chunk_python_file()` and
+`HybridIndex()` without an embedder.
 """
+import ast
+import re
+
 import numpy as np
 from rank_bm25 import BM25Okapi
-from sentence_transformers import CrossEncoder
+from sentence_transformers import CrossEncoder, SentenceTransformer
 
 EMBEDDING_MODEL = "all-MiniLM-L6-v2"
 RERANKER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 
+_CAMEL_RE = re.compile(r"(?<=[a-z])(?=[A-Z])")
+_TOKEN_RE = re.compile(r"[A-Za-z]+|\d+")
+
+
+def tokenize(text: str) -> list[str]:
+    """Code-aware tokenizer: splits snake_case, camelCase and punctuation, so
+    `get_user_name`, `getUserName` and `get user name` all match each other.
+    (The old `.split()` treated `foo(bar)` as one opaque token.)"""
+    return [t.lower() for t in _TOKEN_RE.findall(_CAMEL_RE.sub(" ", text))] or ["_empty"]
+
+
+# --- Chunking ----------------------------------------------------------------
+
+def chunk_source(label: str, source: str) -> list[dict]:
+    """Split Python source (already in memory) into function/class chunks."""
+    whole = [{"id": f"{label}:0", "file": label, "name": label,
+              "type": "Module", "start_line": 1, "text": source}]
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return whole  # partial snippet: keep it searchable as one chunk
+
+    lines = source.splitlines()
+    chunks = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            start = node.lineno - 1
+            end = getattr(node, "end_lineno", start + 1)
+            chunks.append({
+                "id": f"{label}:{node.name}:{node.lineno}",
+                "file": label,
+                "name": node.name,
+                "type": type(node).__name__,
+                "start_line": node.lineno,
+                "text": "\n".join(lines[start:end]),
+            })
+    return chunks or whole
+
+
+def chunk_python_file(path: str) -> list[dict]:
+    """Read a .py file from disk and chunk it (used by phase4 / phase5)."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            source = fh.read()
+    except (OSError, UnicodeDecodeError):
+        return []
+    return chunk_source(path, source) if source.strip() else []
+
+
+# --- Reranker ----------------------------------------------------------------
+
 class Reranker:
     """Cross-Encoder model for precision reranking of retrieved code snippets."""
+
     def __init__(self, model_name: str = RERANKER_MODEL):
         self.model = CrossEncoder(model_name)
 
@@ -18,30 +76,37 @@ class Reranker:
         if not candidates:
             return []
         pairs = [[query, c["text"]] for c, _ in candidates]
-        scores = self.model.predict(pairs)
-        scored_candidates = sorted(zip([c for c, _ in candidates], scores), key=lambda x: x[1], reverse=True)
-        return scored_candidates[:top_k]
+        scores = self.model.predict(pairs, show_progress_bar=False)
+        ranked = sorted(zip([c for c, _ in candidates], scores), key=lambda x: x[1], reverse=True)
+        return ranked[:top_k]
 
+
+# --- Index -------------------------------------------------------------------
 
 class HybridIndex:
-    """Combines Lexical (BM25) and Dense Semantic search with RRF for in-memory chunks."""
-    def __init__(self, embedder):
-        self.embedder = embedder
+    """BM25 + dense embeddings (fused with RRF) over in-memory chunks."""
+
+    def __init__(self, embedder=None):
+        # embedder is optional so phase4/phase5 (which call HybridIndex())
+        # keep working; main.py passes a shared, already-loaded instance.
+        self.embedder = embedder if embedder is not None else SentenceTransformer(EMBEDDING_MODEL)
         self.chunks: list[dict] = []
-        self.tokenized_corpus: list[list[str]] = []
         self.bm25: BM25Okapi | None = None
-        self.embeddings = None
+        self.embeddings: np.ndarray | None = None
 
     def build(self, chunks: list[dict]):
-        """Indexes the provided list of chunk dictionaries in memory."""
         self.chunks = chunks
         if not chunks:
             return
-        corpus_texts = [c["text"] for c in chunks]
-        self.tokenized_corpus = [text.lower().split() for text in corpus_texts]
-        self.bm25 = BM25Okapi(self.tokenized_corpus)
-        # Encode embeddings using the shared embedder instance passed from main.py
-        self.embeddings = self.embedder.encode(corpus_texts, convert_to_tensor=False)
+        texts = [c["text"] for c in chunks]
+        self.bm25 = BM25Okapi([tokenize(t) for t in texts])
+        # Normalised vectors -> cosine similarity is a single matrix product.
+        self.embeddings = np.asarray(
+            self.embedder.encode(
+                texts, convert_to_numpy=True, normalize_embeddings=True,
+                batch_size=32, show_progress_bar=False,
+            )
+        )
 
 
 def hybrid_search(
@@ -49,39 +114,36 @@ def hybrid_search(
     reranker: Reranker,
     query: str,
     retrieve_k: int = 8,
-    final_k: int = 3
+    final_k: int = 3,
 ) -> list[tuple[dict, float]]:
-    """
-    Executes hybrid search combining BM25 and Dense embeddings via RRF,
-    then reranks top candidates using a Cross-Encoder.
-    """
-    if not index.chunks or not index.bm25:
+    """BM25 + dense retrieval fused via RRF, then cross-encoder reranking."""
+    if not index.chunks or index.bm25 is None or index.embeddings is None:
         return []
 
-    # 1. Lexical BM25 search
-    tokenized_query = query.lower().split()
-    bm25_scores = index.bm25.get_scores(tokenized_query)
+    # Tiny corpus: nothing to rank away, skip the (slow) reranker entirely.
+    if len(index.chunks) <= final_k:
+        return [(c, 0.0) for c in index.chunks]
+
+    # 1. Lexical
+    bm25_scores = index.bm25.get_scores(tokenize(query))
     bm25_ranking = np.argsort(bm25_scores)[::-1]
 
-    # 2. Dense Semantic search
-    query_embedding = index.embedder.encode(query, convert_to_tensor=False)
-    cos_scores = np.dot(index.embeddings, query_embedding) / (
-        np.linalg.norm(index.embeddings, axis=1) * np.linalg.norm(query_embedding) + 1e-10
+    # 2. Dense
+    q = np.asarray(
+        index.embedder.encode(query, convert_to_numpy=True, normalize_embeddings=True,
+                              show_progress_bar=False)
     )
-    dense_ranking = np.argsort(cos_scores)[::-1]
+    dense_ranking = np.argsort(index.embeddings @ q)[::-1]
 
-    # 3. Reciprocal Rank Fusion (RRF)
-    fused_scores = {}
+    # 3. Reciprocal Rank Fusion
     k = 60
-    for rank, idx in enumerate(bm25_ranking):
-        fused_scores[idx] = fused_scores.get(idx, 0) + 1 / (k + rank + 1)
-    for rank, idx in enumerate(dense_ranking):
-        fused_scores[idx] = fused_scores.get(idx, 0) + 1 / (k + rank + 1)
+    fused: dict[int, float] = {}
+    for ranking in (bm25_ranking, dense_ranking):
+        for rank, idx in enumerate(ranking):
+            fused[int(idx)] = fused.get(int(idx), 0.0) + 1.0 / (k + rank + 1)
 
-    sorted_indices = sorted(fused_scores.keys(), key=lambda x: fused_scores[x], reverse=True)
-    
-    # Select top initial candidates for reranking
-    candidates = [(index.chunks[idx], fused_scores[idx]) for idx in sorted_indices[:retrieve_k]]
+    top = sorted(fused, key=fused.get, reverse=True)[:retrieve_k]
+    candidates = [(index.chunks[i], fused[i]) for i in top]
 
-    # 4. Cross-Encoder Reranking
+    # 4. Cross-encoder rerank
     return reranker.rerank(query, candidates, top_k=final_k)

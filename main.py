@@ -1,26 +1,31 @@
 """
 Main Orchestration Pipeline for Autonomous Code Analysis Agent.
 
-Integrates LangGraph, Gemini, a Hybrid-RAG `search_codebase` tool (see
-phase3_hybrid_rag.py), and Async SQLite checkpointing. Supports both
-programmatic execution (Streamlit UI) and interactive CLI.
+LangGraph + Gemini + Hybrid-RAG `search_codebase` tool + Async SQLite
+checkpointing. Used by the Streamlit UI (run_agent_query) and an interactive CLI.
 
-Architecture note -- why this calls phase3 directly instead of going
-through the phase5 MCP server/client:
-Spawning an MCP stdio subprocess (phase5_mcpserver.py) from inside a
-Streamlit app is fragile in a hosted environment (process lifecycle,
-stdio buffering, no shell access on some deployment targets). Phase 4
-already showed the simpler, equally valid alternative: call the same
-HybridIndex/Reranker classes in-process, wrapped as a LangChain tool.
-That's what happens here. phase5's MCP client/server remain a useful,
-working demonstration of the protocol on their own -- this file just
-doesn't route production traffic through them.
+What makes this version faster / more reliable:
+  * Model failover: if the primary Gemini model returns 503/429/timeout, short
+    jittered retries run first, then the next model in config.MODEL_CHAIN is
+    used. A model that keeps failing is skipped for MODEL_COOLDOWN seconds.
+  * Fast path: small snippets are sent in the prompt directly -> ONE model
+    call, no embeddings, no reranker, no tool round trips.
+  * Big inputs: the search index is cached per content hash, and the CPU-heavy
+    embedding / reranking work runs in a worker thread so it never freezes
+    the event loop.
+  * Each review gets its own thread id by default, so old reviews are not
+    re-sent to the model on every click (history grew without bound before).
+  * `warm_up()` preloads the ML models once at startup.
 """
 
-import ast
 import asyncio
+import hashlib
 import os
 import sys
+import threading
+import time
+import uuid
+from collections import OrderedDict
 from pathlib import Path
 from typing import Annotated, Optional
 from typing_extensions import TypedDict
@@ -29,138 +34,123 @@ from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from langchain_core.tools import tool
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
-from langgraph.graph import START, StateGraph
+from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode, tools_condition
 
-# The phase*.py scripts (including phase3_hybrid_rag.py) live under src/,
-# while this file lives at the project root -- add src/ to the import path
-# so the import below finds it no matter what directory this script is
-# launched from (local shell, Docker WORKDIR, or Streamlit Cloud).
+# phase*.py scripts live under src/, this file at the project root.
 _SRC_DIR = Path(__file__).resolve().parent / "src"
 if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from phase3_hybrid_rag import EMBEDDING_MODEL, HybridIndex, Reranker, hybrid_search
+from config import (  # noqa: E402
+    DB_PATH,
+    MODEL_CHAIN,
+    MODEL_COOLDOWN,
+    RECURSION_LIMIT,
+    REQUEST_TIMEOUT,
+    RETRY_DELAYS,
+    SMALL_CODE_CHARS,
+    backoff_delay,
+    is_transient,
+)
+from phase3_hybrid_rag import (  # noqa: E402
+    EMBEDDING_MODEL,
+    HybridIndex,
+    Reranker,
+    chunk_source,
+    hybrid_search,
+)
 
-# Path to the persistent SQLite database
-DB_PATH = "agent_memory.db"
-
-# Single source of truth for the model name used by the live app (the
-# other phase*.py scripts each hardcode their own -- see the "kod tekrarı"
-# cleanup item for consolidating those too).
-# Override without touching code: set GEMINI_MODEL in your environment (or
-# Streamlit secrets) if Google retires or overloads the default model.
-MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite")
-
-# Transient Google-side failures (503 "model is overloaded", 429 quota
-# bursts) are retried with growing pauses before giving up. Delays are
-# seconds between attempts, so 4 attempts total.
-RETRY_DELAYS = (2, 5, 10)
-_TRANSIENT_MARKERS = ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "500", "INTERNAL", "DEADLINE_EXCEEDED")
-
-
-def _is_transient(error: Exception) -> bool:
-    text = str(error)
-    return any(marker in text for marker in _TRANSIENT_MARKERS)
-
-SYSTEM_PROMPT = (
+SYSTEM_PROMPT_WITH_TOOLS = (
     "You are a strict Senior Software Engineer. You have a `search_codebase` "
     "tool that searches the code provided for this task (the snippet under "
     "review, plus any attached context files) for related functions or "
-    "classes. Use it whenever the code calls a helper you haven't seen yet, "
-    "or when you want to check whether a pattern (e.g. a security issue) "
-    "repeats elsewhere in the provided code. Structure your response "
-    "exactly as instructed in the user's message."
+    "classes. Use it only when the code calls a helper you haven't seen yet, "
+    "or to check whether a pattern (e.g. a security issue) repeats elsewhere. "
+    "Do not search for things already visible in the message. Structure your "
+    "response exactly as instructed in the user's message."
+)
+
+SYSTEM_PROMPT_NO_TOOLS = (
+    "You are a strict Senior Software Engineer. All the code you need is in "
+    "the message. Structure your response exactly as instructed in the "
+    "user's message."
 )
 
 
 class AgentState(TypedDict):
-    """The graph state schema holding message history."""
     messages: Annotated[list[BaseMessage], add_messages]
 
 
-# --- Model caching -----------------------------------------------------------
-# SentenceTransformer / CrossEncoder weights are only loaded once per process
-# and reused across requests. Without this, build_codebase_tool() below would
-# reload ~200MB of embedding + reranker weights from disk on every single
-# button click in the Streamlit app, which is slow enough to make the tool
-# feel broken even when it's working correctly.
+# --- Heavy model caching (loaded once per process) ---------------------------
 _EMBEDDER = None
-_RERANKER = None
+_RERANKER: Optional[Reranker] = None
+_MODEL_LOCK = threading.Lock()
 
 
 def _get_embedder():
     global _EMBEDDER
-    if _EMBEDDER is None:
-        from sentence_transformers import SentenceTransformer
-        _EMBEDDER = SentenceTransformer(EMBEDDING_MODEL)
-    return _EMBEDDER
+    with _MODEL_LOCK:
+        if _EMBEDDER is None:
+            from sentence_transformers import SentenceTransformer
+            _EMBEDDER = SentenceTransformer(EMBEDDING_MODEL)
+        return _EMBEDDER
 
 
 def _get_reranker() -> Reranker:
     global _RERANKER
-    if _RERANKER is None:
-        _RERANKER = Reranker()
-    return _RERANKER
+    with _MODEL_LOCK:
+        if _RERANKER is None:
+            _RERANKER = Reranker()
+        return _RERANKER
 
 
-# --- Chunking an in-memory snippet -------------------------------------------
+def warm_up() -> None:
+    """Preload embedding + reranker weights. Call once at app start (e.g.
+    inside a Streamlit @st.cache_resource function) so the first user click
+    isn't the one paying the multi-second load."""
+    _get_embedder()
+    _get_reranker()
 
 
-def _chunk_source(label: str, source: str) -> list[dict]:
-    """Same idea as phase3_hybrid_rag.chunk_python_file, but works on a
-    string already in memory (what the user pasted into the UI) instead of
-    reading a file from disk."""
-    try:
-        tree = ast.parse(source)
-    except SyntaxError:
-        # Not fully valid Python (e.g. a deliberately partial snippet) --
-        # fall back to one chunk so search still has something to work with.
-        return [{"id": f"{label}:0", "file": label, "name": label,
-                  "type": "Module", "start_line": 1, "text": source}]
-
-    lines = source.splitlines()
-    chunks = []
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            start = node.lineno - 1
-            end = getattr(node, "end_lineno", start + 1)
-            chunks.append({
-                "id": f"{label}:{node.name}:{node.lineno}",
-                "file": label,
-                "name": node.name,
-                "type": type(node).__name__,
-                "start_line": node.lineno,
-                "text": "\n".join(lines[start:end]),
-            })
-    return chunks or [{"id": f"{label}:0", "file": label, "name": label,
-                         "type": "Module", "start_line": 1, "text": source}]
+# --- Index cache --------------------------------------------------------------
+_INDEX_CACHE: "OrderedDict[str, HybridIndex]" = OrderedDict()
+_INDEX_CACHE_MAX = 8
+_INDEX_LOCK = threading.Lock()
 
 
-def build_codebase_tool(context_files: dict[str, str]):
-    """Builds a `search_codebase` tool scoped to whatever code was provided
-    for THIS request -- the snippet under review plus any optional context
-    files -- instead of a hardcoded external repo (what phase4/phase5 did).
+def _get_index(context_files: dict[str, str]) -> Optional[HybridIndex]:
+    """Build (or reuse) the hybrid index for exactly this code. Re-running a
+    review on the same code skips chunking + embedding entirely."""
+    digest = hashlib.sha1()
+    for name in sorted(context_files):
+        digest.update(f"{name}\0{context_files[name]}\0".encode("utf-8", "ignore"))
+    key = digest.hexdigest()
 
-    If nothing was provided, returns a tool that says so rather than
-    silently indexing nothing or raising, so the agent gets a clear signal
-    instead of a confusing empty result.
-    """
-    all_chunks: list[dict] = []
-    for filename, source in (context_files or {}).items():
-        if source and source.strip():
-            all_chunks.extend(_chunk_source(filename, source))
+    with _INDEX_LOCK:
+        if key in _INDEX_CACHE:
+            _INDEX_CACHE.move_to_end(key)
+            return _INDEX_CACHE[key]
 
-    if not all_chunks:
-        @tool
-        async def search_codebase(query: str) -> str:
-            """Search the code provided for this task for related functions or classes."""
-            return "No code has been provided to search yet."
-        return search_codebase
+    chunks: list[dict] = []
+    for filename, source in context_files.items():
+        chunks.extend(chunk_source(filename, source))
+    if not chunks:
+        return None
 
     index = HybridIndex(embedder=_get_embedder())
-    index.build(all_chunks)
+    index.build(chunks)
+
+    with _INDEX_LOCK:
+        _INDEX_CACHE[key] = index
+        while len(_INDEX_CACHE) > _INDEX_CACHE_MAX:
+            _INDEX_CACHE.popitem(last=False)
+    return index
+
+
+def build_codebase_tool(index: HybridIndex):
+    """`search_codebase` tool bound to an already-built index."""
     reranker = _get_reranker()
 
     @tool
@@ -169,7 +159,8 @@ def build_codebase_tool(context_files: dict[str, str]):
         and any attached context files) for functions or classes relevant
         to the query. Use this to find how a function is used elsewhere, or
         to check a helper before judging it."""
-        results = hybrid_search(index, reranker, query, retrieve_k=8, final_k=3)
+        # Embedding + cross-encoder are CPU-bound: keep them off the event loop.
+        results = await asyncio.to_thread(hybrid_search, index, reranker, query, 8, 3)
         if not results:
             return "No relevant code found for that query."
         return "\n".join(
@@ -180,8 +171,53 @@ def build_codebase_tool(context_files: dict[str, str]):
     return search_codebase
 
 
+# --- LLM calls with retry + failover -----------------------------------------
+_LLMS: dict[str, ChatGoogleGenerativeAI] = {}
+_COOLDOWN_UNTIL: dict[str, float] = {}
+
+
+def _get_llm(model_name: str, api_key: str) -> ChatGoogleGenerativeAI:
+    if model_name not in _LLMS:
+        _LLMS[model_name] = ChatGoogleGenerativeAI(
+            model=model_name,
+            temperature=0.2,
+            google_api_key=api_key,
+            # Keep the client's own retries small: we do bounded retries +
+            # failover ourselves, so nested retries don't stretch the wait.
+            max_retries=1,
+            timeout=REQUEST_TIMEOUT,
+        )
+    return _LLMS[model_name]
+
+
+def _models_to_try() -> list[str]:
+    now = time.monotonic()
+    healthy = [m for m in MODEL_CHAIN if _COOLDOWN_UNTIL.get(m, 0.0) <= now]
+    return healthy or list(MODEL_CHAIN)  # all cooling down -> try everything
+
+
+async def _invoke_with_failover(messages: list[BaseMessage], tools: list, api_key: str):
+    last_error: Optional[BaseException] = None
+    for model_name in _models_to_try():
+        llm = _get_llm(model_name, api_key)
+        runnable = llm.bind_tools(tools) if tools else llm
+        for attempt in range(len(RETRY_DELAYS) + 1):
+            try:
+                return await runnable.ainvoke(messages)
+            except Exception as error:
+                if not is_transient(error):
+                    raise  # real bug (bad key, bad request...): don't mask it
+                last_error = error
+                if attempt < len(RETRY_DELAYS):
+                    await asyncio.sleep(backoff_delay(RETRY_DELAYS[attempt]))
+        _COOLDOWN_UNTIL[model_name] = time.monotonic() + MODEL_COOLDOWN
+    assert last_error is not None
+    raise last_error
+
+
+# --- Helpers ------------------------------------------------------------------
+
 def _extract_text(raw_content) -> str:
-    """Safely extracts plain text from either a string or a block-list response."""
     if isinstance(raw_content, list):
         return "".join(
             part.get("text", "") if isinstance(part, dict) else str(part)
@@ -192,81 +228,94 @@ def _extract_text(raw_content) -> str:
     return str(raw_content)
 
 
+def _compose_user_message(user_query: str, context_files: dict[str, str]) -> str:
+    """Fast path only: make sure every attached file is actually in the
+    prompt (skip ones the user already pasted into the query)."""
+    extras = [
+        f"### Attached file: {name}\n```python\n{source}\n```"
+        for name, source in context_files.items()
+        if source.strip() not in user_query
+    ]
+    return user_query + ("\n\n" + "\n\n".join(extras) if extras else "")
+
+
+# --- Main entry point ---------------------------------------------------------
+
 async def run_agent_query(
     user_query: str,
-    session_id: str = "default_session",
+    session_id: Optional[str] = None,
     context_files: Optional[dict[str, str]] = None,
 ) -> tuple[str, list[dict]]:
     """
-    Executes a single query within an isolated, tool-calling LangGraph
-    workflow. The agent can call `search_codebase` (backed by the Phase 3
-    Hybrid RAG engine, scoped to `context_files`) before answering.
+    Run one query through the agent. Returns (answer_text, tool_calls_made).
 
-    Returns (answer_text, tool_calls_made) so callers -- notably the
-    Streamlit UI -- can show the user what the agent actually searched for,
-    instead of the tool use happening invisibly.
+    session_id=None (default) -> a fresh thread per call: independent
+    reviews, nothing from earlier clicks is re-sent to the model.
+    Pass a fixed session_id (the CLI does) for a continuing conversation.
     """
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
-        raise ValueError("GEMINI_API_KEY environment variable is not set. Please define it in your PowerShell session.")
+        raise ValueError("GEMINI_API_KEY environment variable is not set.")
 
-    llm = ChatGoogleGenerativeAI(model=MODEL_NAME, temperature=0.2, google_api_key=api_key)
+    files = {k: v for k, v in (context_files or {}).items() if v and v.strip()}
+    total_chars = sum(len(v) for v in files.values())
 
-    search_codebase = build_codebase_tool(context_files or {})
-    tools = [search_codebase]
-    llm_with_tools = llm.bind_tools(tools)
+    tools: list = []
+    if total_chars > SMALL_CODE_CHARS:
+        index = await asyncio.to_thread(_get_index, files)
+        if index is not None:
+            tools = [build_codebase_tool(index)]
+
+    system_prompt = SYSTEM_PROMPT_WITH_TOOLS if tools else SYSTEM_PROMPT_NO_TOOLS
+    human_text = user_query if tools else _compose_user_message(user_query, files)
+    session_id = session_id or f"review-{uuid.uuid4().hex}"
 
     async def call_model(state: AgentState):
-        messages_to_send = [SystemMessage(content=SYSTEM_PROMPT)] + state["messages"]
-        for attempt in range(len(RETRY_DELAYS) + 1):
-            try:
-                response = await llm_with_tools.ainvoke(messages_to_send)
-                return {"messages": [response]}
-            except Exception as error:
-                last_attempt = attempt == len(RETRY_DELAYS)
-                if last_attempt or not _is_transient(error):
-                    raise
-                await asyncio.sleep(RETRY_DELAYS[attempt])
+        messages = [SystemMessage(content=system_prompt)] + state["messages"]
+        response = await _invoke_with_failover(messages, tools, api_key)
+        return {"messages": [response]}
 
     workflow = StateGraph(AgentState)
     workflow.add_node("agent", call_model)
-    workflow.add_node("tools", ToolNode(tools=tools))
-    workflow.add_conditional_edges("agent", tools_condition)
-    workflow.add_edge("tools", "agent")
     workflow.add_edge(START, "agent")
+    if tools:
+        workflow.add_node("tools", ToolNode(tools=tools))
+        workflow.add_conditional_edges("agent", tools_condition)
+        workflow.add_edge("tools", "agent")
+    else:
+        workflow.add_edge("agent", END)
 
     async with AsyncSqliteSaver.from_conn_string(DB_PATH) as checkpointer:
         app = workflow.compile(checkpointer=checkpointer)
-        config = {"configurable": {"thread_id": session_id}}
-
+        config = {
+            "configurable": {"thread_id": session_id},
+            "recursion_limit": RECURSION_LIMIT,
+        }
         response = await app.ainvoke(
-            {"messages": [HumanMessage(content=user_query)]},
+            {"messages": [HumanMessage(content=human_text)]},
             config=config,
         )
 
-        messages = response["messages"]
+    messages = response["messages"]
 
-        # Walk the full message history for this turn to log every tool
-        # call the agent made, so the UI can show it -- not just the final
-        # answer.
-        tool_calls_made: list[dict] = []
-        for message in messages:
-            for call in getattr(message, "tool_calls", None) or []:
-                tool_calls_made.append({"name": call["name"], "args": call.get("args", {})})
+    # Only report tool calls from THIS turn (the thread history can contain
+    # earlier turns when a fixed session_id is used).
+    last_human = max(i for i, m in enumerate(messages) if isinstance(m, HumanMessage))
+    tool_calls_made = [
+        {"name": call["name"], "args": call.get("args", {})}
+        for m in messages[last_human + 1:]
+        for call in (getattr(m, "tool_calls", None) or [])
+    ]
 
-        answer_text = _extract_text(messages[-1].content)
-        return answer_text, tool_calls_made
+    return _extract_text(messages[-1].content), tool_calls_made
 
 
 async def run_cli():
-    """Fallback interactive CLI loop for terminal testing."""
-    print("Master Project Assembly: Autonomous Code Analysis Agent")
+    print("Autonomous Code Analysis Agent")
     print("=" * 65)
-    print("All systems operational. Type your query or 'exit' to quit.\n")
-    print("Tip: paste code directly in your message -- the agent can search")
-    print("it with the search_codebase tool while forming its answer.\n")
+    print("Type your query or 'exit' to quit. Paste code directly in your message.\n")
 
-    session_id = "cli_session"
+    session_id = "cli_session"  # fixed id -> the CLI keeps conversation memory
 
     while True:
         try:
